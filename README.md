@@ -41,7 +41,7 @@ backend needs `cargo install oqi-cli --features gpu`.
 
 ```toml
 [dependencies]
-oqi = "0.1"
+oqi = "0.2"
 ```
 
 ```rust

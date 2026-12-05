@@ -178,7 +178,7 @@ struct RunArgs {
     /// state-vector simulators and `rayon`/`rayon-simd` their
     /// multi-threaded variants; `gpu` is the WebGPU simulator (single
     /// precision; needs the `gpu` build feature and an adapter) and
-    /// `prefer-gpu` falls back to `scalar` without one; `auto` routes
+    /// `prefer-gpu` falls back to `simd` without one; `auto` routes
     /// through a stabilizer tableau, then an exact sum over Cliffords,
     /// then a dense state vector; `sum` is `auto` without the dense
     /// fallback; `mps` is a matrix-product-state simulator, approximate once

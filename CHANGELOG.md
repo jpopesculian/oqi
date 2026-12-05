@@ -3,6 +3,22 @@
 All notable changes to oqi are recorded here. The crates are versioned
 together; this project follows [Semantic Versioning](https://semver.org).
 
+## 0.2.0
+
+- The JavaScript package is published to npm as `@jpopesculian/oqi`, and the
+  Python package to PyPI as `oqi-py`, alongside the crates.
+- **Breaking** (`oqi-js`): `run`'s `statevector` is a `Float64Array`, not a
+  `number[]`. Code that calls array methods such as `map` on it needs
+  `Array.from` first.
+- `oqi-js` runs on the `simd` backend by default, and its package is built
+  with WebAssembly SIMD. The playground's CPU simulators are `simd` too.
+- `prefer-gpu` falls back to `simd`, not `scalar`, when no GPU is available.
+- Faster dense state vectors (`scalar` and `simd`): a controlled gate visits
+  only the amplitudes its controls select, and diagonal gates (Z, S, T, RZ,
+  CZ, CP, …) and anti-diagonal ones (X, Y, CX, CY, …) have their own
+  kernels. Ten layers of `h`, `rz` and `cx` on 20 qubits in WebAssembly take
+  under half their previous time.
+
 ## 0.1.0
 
 The first release.

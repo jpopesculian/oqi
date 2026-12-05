@@ -193,6 +193,18 @@ README and symlinked license files; integration tests that read the repo's
 runs fmt, clippy, tests, wasm and Python tests, docs, an MSRV check and
 `cargo package --workspace`.
 
+To release: bump `[workspace.package] version` and the versions in
+`[workspace.dependencies]`, rename the CHANGELOG's `## Unreleased` to
+`## X.Y.Z`, and push the tag `vX.Y.Z`. `.github/workflows/release.yml` checks
+the tag against the version and the CHANGELOG, runs CI, then publishes with
+trusted publishing (no stored tokens): the crates with `cargo publish
+--workspace`, `js/` to npm as `@jpopesculian/oqi` (wasm-pack's `oqi-js`,
+renamed: npm refuses `oqi` and `oqi-js` as too similar to other names; `web`
+target with `gpu`), and `py/` to PyPI as `oqi-py` (abi3 wheels and an sdist);
+it ends with a GitHub Release whose notes are the CHANGELOG section. Each
+registry is its own job, so a failed one can be re-run alone, except that a
+crates job that failed partway stops at the first crate already published.
+
 ## Reference material
 
 `docs/*.rst` is the OpenQASM 3.0 language spec (the authoritative description of

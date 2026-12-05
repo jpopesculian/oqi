@@ -19,8 +19,8 @@ use oqi_vm::{
 };
 
 /// A representative workload: a Hadamard layer, several rotation layers
-/// (uncontrolled — the vectorized path), then a CX ladder (controlled — the
-/// scalar fallback path).
+/// (general matrices), then a CX ladder (controlled anti-diagonal matrices,
+/// each with a diagonal phase on its control).
 fn workload(b: &mut dyn QuantumBackend, n: u32, layers: usize) {
     let none = GateModifiers::none();
     for q in 0..n {

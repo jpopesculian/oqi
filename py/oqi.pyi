@@ -75,7 +75,7 @@ class RunResult:
     @property
     def backend(self) -> Backend:
         """The backend that ran (``"prefer-gpu"`` resolves to ``"gpu"`` or
-        ``"scalar"``)."""
+        ``"simd"``)."""
     @property
     def precision(self) -> Precision:
         """The amplitude precision that ran."""

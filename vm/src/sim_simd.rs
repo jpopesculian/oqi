@@ -3,16 +3,20 @@
 //! `Vec<F>`s so the per-gate complex arithmetic vectorizes without lane
 //! shuffles.
 //!
-//! A single-qubit gate touches amplitude pairs that split into independent
-//! contiguous blocks of length `2·target_bit`: within a block the
-//! clear-target half pairs element-wise with the set-target half. The
-//! vectorized kernel runs over those contiguous slices. Controlled gates
-//! fall back to a scalar SoA loop that tests the control mask per element
-//! (the control bit pattern is not uniform within a block).
+//! A gate touches amplitude pairs that come in contiguous runs: below the
+//! lowest of its target and control bits every index of a run shares the
+//! same target and control bits, and a clear-target run pairs element-wise
+//! with the set-target run `2^target` further on. The vectorized kernels
+//! run over those slices, visiting only the runs whose controls hold.
+//! Diagonal and anti-diagonal matrices have kernels of their own; runs
+//! shorter than a SIMD lane go through the kernels' scalar tails.
 
-use crate::state::{Gate, Unitary};
+#[cfg(feature = "parallel")]
+use crate::state::BlockRuns;
+use crate::state::{Gate, Runs, Shape, Unitary, mask};
 use async_trait::async_trait;
 use num_complex::Complex;
+use num_traits::One;
 use wide::{f32x8, f64x4};
 
 use crate::backend::{GateModifiers, MAX_STATE_BYTES, QuantumBackend};
@@ -49,6 +53,20 @@ mod sealed {
             b_re: &mut [Self],
             b_im: &mut [Self],
         );
+
+        /// Multiply one half-block by `c` in place.
+        fn scale_block(c: Complex<Self>, re: &mut [Self], im: &mut [Self]);
+
+        /// Apply the anti-diagonal matrix `[[0, m01], [m10, 0]]` to one
+        /// block in place: `a' = m01·b`, `b' = m10·a`.
+        fn swap_block(
+            m01: Complex<Self>,
+            m10: Complex<Self>,
+            a_re: &mut [Self],
+            a_im: &mut [Self],
+            b_re: &mut [Self],
+            b_im: &mut [Self],
+        );
     }
 }
 
@@ -70,6 +88,7 @@ macro_rules! scalar_pair {
 macro_rules! impl_simd_lane {
     ($f:ty, $v:ty, $lanes:expr) => {
         impl Lane for $f {
+            #[inline(always)]
             fn apply_block(
                 m: &[[Complex<$f>; 2]; 2],
                 a_re: &mut [$f],
@@ -114,8 +133,89 @@ macro_rules! impl_simd_lane {
                     k += 1;
                 }
             }
+
+            #[inline(always)]
+            fn scale_block(c: Complex<$f>, re: &mut [$f], im: &mut [$f]) {
+                let cr = <$v>::splat(c.re);
+                let ci = <$v>::splat(c.im);
+                let len = re.len();
+                let mut k = 0;
+                while k + $lanes <= len {
+                    let r = <$v>::new(arr::<$f, $lanes>(&re[k..]));
+                    let i = <$v>::new(arr::<$f, $lanes>(&im[k..]));
+                    re[k..k + $lanes].copy_from_slice(&(cr * r - ci * i).to_array());
+                    im[k..k + $lanes].copy_from_slice(&(cr * i + ci * r).to_array());
+                    k += $lanes;
+                }
+                while k < len {
+                    let (r, i) = (re[k], im[k]);
+                    re[k] = c.re * r - c.im * i;
+                    im[k] = c.re * i + c.im * r;
+                    k += 1;
+                }
+            }
+
+            #[inline(always)]
+            fn swap_block(
+                m01: Complex<$f>,
+                m10: Complex<$f>,
+                a_re: &mut [$f],
+                a_im: &mut [$f],
+                b_re: &mut [$f],
+                b_im: &mut [$f],
+            ) {
+                let m01r = <$v>::splat(m01.re);
+                let m01i = <$v>::splat(m01.im);
+                let m10r = <$v>::splat(m10.re);
+                let m10i = <$v>::splat(m10.im);
+                let len = a_re.len();
+                let mut k = 0;
+                while k + $lanes <= len {
+                    let ar = <$v>::new(arr::<$f, $lanes>(&a_re[k..]));
+                    let ai = <$v>::new(arr::<$f, $lanes>(&a_im[k..]));
+                    let br = <$v>::new(arr::<$f, $lanes>(&b_re[k..]));
+                    let bi = <$v>::new(arr::<$f, $lanes>(&b_im[k..]));
+                    a_re[k..k + $lanes].copy_from_slice(&(m01r * br - m01i * bi).to_array());
+                    a_im[k..k + $lanes].copy_from_slice(&(m01r * bi + m01i * br).to_array());
+                    b_re[k..k + $lanes].copy_from_slice(&(m10r * ar - m10i * ai).to_array());
+                    b_im[k..k + $lanes].copy_from_slice(&(m10r * ai + m10i * ar).to_array());
+                    k += $lanes;
+                }
+                while k < len {
+                    let (ar, ai, br, bi) = (a_re[k], a_im[k], b_re[k], b_im[k]);
+                    a_re[k] = m01.re * br - m01.im * bi;
+                    a_im[k] = m01.re * bi + m01.im * br;
+                    b_re[k] = m10.re * ar - m10.im * ai;
+                    b_im[k] = m10.re * ai + m10.im * ar;
+                    k += 1;
+                }
+            }
         }
     };
+}
+
+/// Apply `shape` to one block: the run `a` (target clear) and its partner
+/// `b` (target set).
+#[inline(always)]
+fn apply_pair<F: Amplitude>(
+    shape: &Shape<F>,
+    a_re: &mut [F],
+    a_im: &mut [F],
+    b_re: &mut [F],
+    b_im: &mut [F],
+) {
+    match *shape {
+        Shape::General(m) => F::apply_block(&m, a_re, a_im, b_re, b_im),
+        Shape::Diagonal(d0, d1) => {
+            if !d0.is_one() {
+                F::scale_block(d0, a_re, a_im);
+            }
+            if !d1.is_one() {
+                F::scale_block(d1, b_re, b_im);
+            }
+        }
+        Shape::AntiDiagonal(m01, m10) => F::swap_block(m01, m10, a_re, a_im, b_re, b_im),
+    }
 }
 
 impl_simd_lane!(f64, f64x4, 4);
@@ -199,7 +299,7 @@ impl<F: Amplitude> SimdSim<F> {
         F::from(x).expect("gate angle representable in amplitude precision")
     }
 
-    /// Apply a 2×2 matrix to `target`, conditioned on the control masks.
+    /// Apply a 2×2 matrix to `target`, conditioned on the controls.
     fn apply_mat(
         &mut self,
         m: &[[Complex<F>; 2]; 2],
@@ -207,54 +307,45 @@ impl<F: Amplitude> SimdSim<F> {
         controls: &[u32],
         neg: &[u32],
     ) {
+        let shape = Shape::of(*m);
         let t = 1usize << target;
-        let n = self.re.len();
+        let bits = self.re.len().trailing_zeros() as usize;
+        let controls = mask(controls.iter().map(|&c| c as usize));
+        let neg = mask(neg.iter().map(|&c| c as usize));
 
-        if controls.is_empty() && neg.is_empty() {
-            let block = 2 * t;
-
-            #[cfg(feature = "parallel")]
-            if self.parallel {
-                use rayon::prelude::*;
-                self.re
-                    .par_chunks_mut(block)
-                    .zip(self.im.par_chunks_mut(block))
-                    .for_each(|(re_blk, im_blk)| {
-                        let (re_lo, re_hi) = re_blk.split_at_mut(t);
-                        let (im_lo, im_hi) = im_blk.split_at_mut(t);
-                        F::apply_block(m, re_lo, im_lo, re_hi, im_hi);
-                    });
-                return;
-            }
-
-            let mut base = 0;
-            while base < n {
-                let (re_lo, re_hi) = self.re[base..base + block].split_at_mut(t);
-                let (im_lo, im_hi) = self.im[base..base + block].split_at_mut(t);
-                F::apply_block(m, re_lo, im_lo, re_hi, im_hi);
-                base += block;
-            }
+        #[cfg(feature = "parallel")]
+        if self.parallel {
+            use rayon::prelude::*;
+            let blocks = BlockRuns::new(bits, target, controls, neg);
+            self.re
+                .par_chunks_mut(blocks.len())
+                .zip(self.im.par_chunks_mut(blocks.len()))
+                .enumerate()
+                .filter(|&(block, _)| blocks.selects(block))
+                .for_each(|(_, (re, im))| apply_runs(&shape, &blocks.runs, t, re, im));
             return;
         }
 
-        for i in 0..n {
-            if i & t != 0 {
-                continue;
-            }
-            if controls.iter().any(|&c| i & (1usize << c) == 0) {
-                continue;
-            }
-            if neg.iter().any(|&c| i & (1usize << c) != 0) {
-                continue;
-            }
-            let j = i | t;
-            let (nar, nai, nbr, nbi) =
-                scalar_pair!(m, self.re[i], self.im[i], self.re[j], self.im[j]);
-            self.re[i] = nar;
-            self.im[i] = nai;
-            self.re[j] = nbr;
-            self.im[j] = nbi;
-        }
+        let runs = Runs::new(bits, t | controls | neg, controls);
+        apply_runs(&shape, &runs, t, &mut self.re, &mut self.im);
+    }
+}
+
+/// Apply `shape` to the runs of `re`/`im` (the whole state or one block)
+/// that `runs` picks, each paired with the run `t` further on.
+#[inline(always)]
+fn apply_runs<F: Amplitude>(shape: &Shape<F>, runs: &Runs, t: usize, re: &mut [F], im: &mut [F]) {
+    let len = runs.len();
+    for s in runs.starts() {
+        let (re_lo, re_hi) = re.split_at_mut(s | t);
+        let (im_lo, im_hi) = im.split_at_mut(s | t);
+        apply_pair(
+            shape,
+            &mut re_lo[s..s + len],
+            &mut im_lo[s..s + len],
+            &mut re_hi[..len],
+            &mut im_hi[..len],
+        );
     }
 }
 
@@ -363,6 +454,7 @@ mod tests {
     use super::*;
     use crate::backend::apply_gphase;
     use crate::sim::StateVectorSim;
+    use crate::state::oracle;
     use std::f64::consts::{FRAC_PI_2, PI};
 
     const TOL: f64 = 1e-9;
@@ -397,6 +489,15 @@ mod tests {
         let c0 = GateModifiers::ctrl(&[0]);
         b.u(3, PI, 0.0, PI, &c0).unwrap();
         b.u(1, PI, 0.0, PI, &GateModifiers::ctrl(&[2])).unwrap();
+        // CCX(0, 1 -> 2), X on 3 when 2 is |0⟩, CZ(1, 0), CP(0.4)(3, 2)
+        b.u(2, PI, 0.0, PI, &GateModifiers::ctrl(&[0, 1])).unwrap();
+        let neg = GateModifiers {
+            neg_controls: vec![2],
+            ..GateModifiers::none()
+        };
+        b.u(3, PI, 0.0, PI, &neg).unwrap();
+        b.u(0, 0.0, 0.0, PI, &GateModifiers::ctrl(&[1])).unwrap();
+        b.u(2, 0.0, 0.0, 0.4, &GateModifiers::ctrl(&[3])).unwrap();
         // controlled gphase (relative phase) and a global phase
         apply_gphase(b, 0.7, &c0).unwrap();
         b.gphase(0.3).unwrap();
@@ -434,6 +535,66 @@ mod tests {
         })
     }
 
+    /// A 6-qubit simulator (runs of 1 to 32 amplitudes, shorter and longer
+    /// than a SIMD lane) holding the oracle's state.
+    fn oracle_sim<F: Amplitude>() -> SimdSim<F> {
+        let mut sim = SimdSim::<F>::new(6).unwrap();
+        for (i, a) in oracle::state(6).into_iter().enumerate() {
+            sim.re[i] = SimdSim::<F>::cast(a.re);
+            sim.im[i] = SimdSim::<F>::cast(a.im);
+        }
+        sim
+    }
+
+    /// Every oracle gate on every placement of target and controls matches
+    /// the per-element loop within `tol`, and the rayon path gives exactly
+    /// the serial state.
+    fn matches_the_per_element_loop<F: Amplitude>(tol: f64) {
+        pollster::block_on(async {
+            for &(theta, phi, lambda, power) in &oracle::GATES {
+                for (target, controls, neg) in oracle::placements(6) {
+                    let mods = GateModifiers {
+                        controls: controls.iter().map(|&c| c as u32).collect(),
+                        neg_controls: neg.iter().map(|&c| c as u32).collect(),
+                        power,
+                    };
+                    let case = format!(
+                        "U({theta}, {phi}, {lambda})^{power} on {target}, \
+                         controls {controls:?}, neg {neg:?}"
+                    );
+                    let mut sim = oracle_sim::<F>();
+                    sim.u(target as u32, theta, phi, lambda, &mods).unwrap();
+
+                    let mut want = oracle::state(6);
+                    let m = Gate::new(Unitary::new(theta, phi, lambda))
+                        .pow(power)
+                        .matrix();
+                    oracle::apply(&mut want, m, target, &controls, &neg);
+                    for (x, y) in sim.amplitudes().await.unwrap().iter().zip(&want) {
+                        assert!((x - y).norm() < tol, "{case}: {x} vs {y}");
+                    }
+
+                    #[cfg(feature = "parallel")]
+                    {
+                        let mut par = oracle_sim::<F>().with_parallel(true);
+                        par.u(target as u32, theta, phi, lambda, &mods).unwrap();
+                        assert!(par.re == sim.re && par.im == sim.im, "{case}: parallel");
+                    }
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn matches_the_per_element_loop_f64() {
+        matches_the_per_element_loop::<f64>(1e-12);
+    }
+
+    #[test]
+    fn matches_the_per_element_loop_f32() {
+        matches_the_per_element_loop::<f32>(1e-5);
+    }
+
     /// `reset_state` returns to exactly |0…0⟩, tracked global phase included.
     #[test]
     fn reset_state_clears_the_global_phase() {
@@ -462,6 +623,8 @@ mod tests {
                 .with_parallel(true);
             single_qubit_gates(&mut serial, 8, (0.21, 0.13, 0.42));
             single_qubit_gates(&mut parallel, 8, (0.21, 0.13, 0.42));
+            controlled_gates(&mut serial);
+            controlled_gates(&mut parallel);
             for (x, y) in serial
                 .amplitudes()
                 .await

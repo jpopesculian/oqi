@@ -26,8 +26,8 @@ const BACKENDS: Record<
   BackendSel,
   { backend: BackendName; precision: Precision }
 > = {
-  'cpu-f64': { backend: 'scalar', precision: 'f64' },
-  'cpu-f32': { backend: 'scalar', precision: 'f32' },
+  'cpu-f64': { backend: 'simd', precision: 'f64' },
+  'cpu-f32': { backend: 'simd', precision: 'f32' },
   mps: { backend: 'mps', precision: 'f64' },
   gpu: { backend: 'gpu', precision: 'f32' },
 };

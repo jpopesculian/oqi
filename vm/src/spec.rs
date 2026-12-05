@@ -34,7 +34,7 @@ pub enum BackendKind {
     /// the `gpu` build feature and a working adapter.
     Gpu,
     /// [`Gpu`](BackendKind::Gpu) when it's available, else
-    /// [`Scalar`](BackendKind::Scalar).
+    /// [`Simd`](BackendKind::Simd).
     PreferGpu,
     /// Auto-routing ([`AutoSim`]): stabilizer tableau, then an exact sum
     /// over Cliffords, then (if [`SumPolicy::dense_escape`]) a dense state
@@ -252,7 +252,7 @@ impl BackendSpec {
                     self.precision = Precision::F32;
                     return Ok((backend, self));
                 }
-                Err(_) => BackendKind::Scalar,
+                Err(_) => BackendKind::Simd,
             };
         }
         let backend: Box<dyn QuantumBackend> = match (self.kind, self.precision) {

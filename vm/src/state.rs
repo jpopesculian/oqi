@@ -95,6 +95,131 @@ impl<F: Float> From<Unitary<F>> for Gate<F> {
     }
 }
 
+/// A gate's 2×2 matrix, by the kernel that applies it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Shape<F> {
+    General([[Complex<F>; 2]; 2]),
+    /// `diag(d0, d1)`: Z, S, T, P, RZ, and with controls CZ, CP, CRZ.
+    Diagonal(Complex<F>, Complex<F>),
+    /// `[[0, m01], [m10, 0]]`: X, Y, and with controls CX, CY.
+    AntiDiagonal(Complex<F>, Complex<F>),
+}
+
+impl<F: Float> Shape<F> {
+    /// Classify `m`. Matrices built from `U(θ, φ, λ)` carry rounding noise
+    /// (X has cos(π/2) ≈ 6.1e-17 on its diagonal), so entries within a few
+    /// machine epsilons of zero count as zero.
+    pub(crate) fn of(m: [[Complex<F>; 2]; 2]) -> Self {
+        let tol = F::epsilon() * F::from(4).unwrap();
+        let zero = |z: Complex<F>| z.re.abs() < tol && z.im.abs() < tol;
+        if zero(m[0][1]) && zero(m[1][0]) {
+            Shape::Diagonal(m[0][0], m[1][1])
+        } else if zero(m[0][0]) && zero(m[1][1]) {
+            Shape::AntiDiagonal(m[0][1], m[1][0])
+        } else {
+            Shape::General(m)
+        }
+    }
+}
+
+/// The amplitudes a gate updates, as runs of [`len`](Self::len) consecutive
+/// indices: the runs of a `2^bits` index range whose bits in a mask hold
+/// fixed values. No bit below the lowest fixed one is fixed, so a run is as
+/// long as that bit allows, and the runs that fail the mask are never
+/// visited.
+///
+/// For a gate on `target`, the mask is the target and the controls, and
+/// the target bit is clear: each run pairs element-wise with the run at
+/// `start | 1 << target`, `2^target` further on.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Runs {
+    /// The fixed bits and the bits within a run.
+    skip: usize,
+    /// The fixed bits that are set.
+    set: usize,
+    len: usize,
+    count: usize,
+}
+
+impl Runs {
+    /// The runs of `0..2^bits` whose bits in `mask` equal those in `set`
+    /// (`set` ⊆ `mask` < `2^bits`).
+    pub(crate) fn new(bits: usize, mask: usize, set: usize) -> Self {
+        let shift = if mask == 0 {
+            bits
+        } else {
+            mask.trailing_zeros() as usize
+        };
+        let len = 1 << shift;
+        Runs {
+            skip: mask | (len - 1),
+            set,
+            len,
+            count: 1 << (bits - shift - mask.count_ones() as usize),
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Each run's first index, ascending. From one start to the next, the
+    /// free bits count up by one: with every fixed and in-run bit set, a
+    /// `+ 1` carries through them to the next free bit.
+    pub(crate) fn starts(&self) -> impl Iterator<Item = usize> {
+        let Runs { skip, set, .. } = *self;
+        std::iter::successors(Some(set), move |&s| Some(((s | skip) + 1) & !skip | set))
+            .take(self.count)
+    }
+}
+
+/// A bit mask of qubit positions.
+pub(crate) fn mask(qubits: impl IntoIterator<Item = usize>) -> usize {
+    qubits.into_iter().fold(0, |m, q| m | 1 << q)
+}
+
+/// Apply `shape` to the runs of `state` (the whole state or one block) that
+/// `runs` picks, each paired with the run `t` further on.
+fn apply_runs<F: Float>(shape: &Shape<F>, runs: &Runs, t: usize, state: &mut [Complex<F>]) {
+    let len = runs.len();
+    for s in runs.starts() {
+        let (lo, hi) = state.split_at_mut(s | t);
+        apply_pair(shape, &mut lo[s..s + len], &mut hi[..len]);
+    }
+}
+
+/// Apply `shape` to the run `a` (target clear) and its partner `b` (target
+/// set): `a' = m00·a + m01·b`, `b' = m10·a + m11·b`.
+fn apply_pair<F: Float>(shape: &Shape<F>, a: &mut [Complex<F>], b: &mut [Complex<F>]) {
+    match *shape {
+        Shape::General(m) => {
+            for (x, y) in a.iter_mut().zip(b) {
+                let (p, q) = (*x, *y);
+                *x = m[0][0] * p + m[0][1] * q;
+                *y = m[1][0] * p + m[1][1] * q;
+            }
+        }
+        Shape::Diagonal(d0, d1) => {
+            scale(a, d0);
+            scale(b, d1);
+        }
+        Shape::AntiDiagonal(m01, m10) => {
+            for (x, y) in a.iter_mut().zip(b) {
+                let (p, q) = (*x, *y);
+                *x = m01 * q;
+                *y = m10 * p;
+            }
+        }
+    }
+}
+
+/// Multiply `xs` by `c`, unless `c` is exactly 1.
+fn scale<F: Float>(xs: &mut [Complex<F>], c: Complex<F>) {
+    if !c.is_one() {
+        xs.iter_mut().for_each(|x| *x = *x * c);
+    }
+}
+
 fn matrix_pow<F: Float>(m: [[Complex<F>; 2]; 2], k: F) -> [[Complex<F>; 2]; 2] {
     let two = F::one() + F::one();
     let four = two + two;
@@ -233,37 +358,19 @@ impl<F: Float> StateVector<F> {
             assert!(c < self.size, "neg_control qubit out of range");
         }
 
-        let m = gate.matrix();
-        let target_bit = 1usize << target;
-        let n = self.state.len();
-        for i in 0..n {
-            if i & target_bit != 0 {
-                continue;
-            }
-            if gate.controls.iter().any(|&c| i & (1usize << c) == 0) {
-                continue;
-            }
-            if gate.neg_controls.iter().any(|&c| i & (1usize << c) != 0) {
-                continue;
-            }
-            let j = i | target_bit;
-            let a = self.state[i];
-            let b = self.state[j];
-            self.state[i] = m[0][0] * a + m[0][1] * b;
-            self.state[j] = m[1][0] * a + m[1][1] * b;
-        }
+        let shape = Shape::of(gate.matrix());
+        let t = 1usize << target;
+        let controls = mask(gate.controls.iter().copied());
+        let neg = mask(gate.neg_controls.iter().copied());
+        let runs = Runs::new(self.size, t | controls | neg, controls);
+        apply_runs(&shape, &runs, t, &mut self.state);
     }
 }
 
 #[cfg(feature = "parallel")]
 impl<F: Float + Send + Sync> StateVector<F> {
-    /// Rayon-parallel equivalent of [`apply`](Self::apply).
-    ///
-    /// The amplitudes split into independent contiguous blocks of length
-    /// `2·target_bit`: within a block, the first half (target bit clear)
-    /// pairs element-wise with the second half (target bit set). Blocks
-    /// have no cross-dependencies, so they run in parallel. Control masks
-    /// are tested against the global index of each clear-target element.
+    /// Rayon-parallel equivalent of [`apply`](Self::apply): the state splits
+    /// into independent blocks (see [`BlockRuns`]), which run in parallel.
     pub(crate) fn par_apply(&mut self, gate: &Gate<F>, target: usize) {
         use rayon::prelude::*;
 
@@ -279,30 +386,136 @@ impl<F: Float + Send + Sync> StateVector<F> {
             assert!(c < self.size, "neg_control qubit out of range");
         }
 
-        let m = gate.matrix();
-        let target_bit = 1usize << target;
-        let controls = &gate.controls;
-        let neg_controls = &gate.neg_controls;
-
+        let shape = Shape::of(gate.matrix());
+        let t = 1usize << target;
+        let controls = mask(gate.controls.iter().copied());
+        let neg = mask(gate.neg_controls.iter().copied());
+        let blocks = BlockRuns::new(self.size, target, controls, neg);
         self.state
-            .par_chunks_mut(2 * target_bit)
+            .par_chunks_mut(blocks.len())
             .enumerate()
-            .for_each(|(block, chunk)| {
-                let base = block * 2 * target_bit;
-                for k in 0..target_bit {
-                    let i = base + k;
-                    if controls.iter().any(|&c| i & (1usize << c) == 0) {
-                        continue;
-                    }
-                    if neg_controls.iter().any(|&c| i & (1usize << c) != 0) {
-                        continue;
-                    }
-                    let a = chunk[k];
-                    let b = chunk[target_bit + k];
-                    chunk[k] = m[0][0] * a + m[0][1] * b;
-                    chunk[target_bit + k] = m[1][0] * a + m[1][1] * b;
+            .filter(|&(block, _)| blocks.selects(block))
+            .for_each(|(_, block)| apply_runs(&shape, &blocks.runs, t, block));
+    }
+}
+
+/// log₂ of the fewest amplitudes a parallel task gets (unless the whole
+/// state is smaller), so that tasks don't shrink to a few amplitudes. The
+/// tests' small states still split into many blocks.
+#[cfg(feature = "parallel")]
+const MIN_BLOCK_BITS: usize = if cfg!(test) { 2 } else { 12 };
+
+/// A gate's [`Runs`] split into blocks, for kernels that hand out one block
+/// per parallel task. A block holds both halves of every pair in it (it is
+/// at least `2·2^target` long) and at least `2^MIN_BLOCK_BITS` amplitudes. A
+/// block is selected if the controls above it hold at its base; within it,
+/// the target and the controls below pick the runs. The runs are as long as
+/// the whole state's, so the serial and parallel paths split the work into
+/// SIMD lanes alike.
+#[cfg(feature = "parallel")]
+#[derive(Debug, Clone)]
+pub(crate) struct BlockRuns {
+    /// log₂ of the block length.
+    bits: usize,
+    /// Control bits above a block, and the set ones among them.
+    high: usize,
+    high_set: usize,
+    /// The runs within a block, as offsets from its start.
+    pub(crate) runs: Runs,
+}
+
+#[cfg(feature = "parallel")]
+impl BlockRuns {
+    /// The blocks and runs a gate on `target` updates in a state of
+    /// `2^state_bits` amplitudes (`controls` and `neg` are bit masks).
+    pub(crate) fn new(state_bits: usize, target: usize, controls: usize, neg: usize) -> Self {
+        let bits = (target + 1).max(MIN_BLOCK_BITS).min(state_bits);
+        let fixed = 1 << target | controls | neg;
+        let inside = (1usize << bits) - 1;
+        BlockRuns {
+            bits,
+            high: fixed & !inside,
+            high_set: controls & !inside,
+            runs: Runs::new(bits, fixed & inside, controls & inside),
+        }
+    }
+
+    /// The block length.
+    pub(crate) fn len(&self) -> usize {
+        1 << self.bits
+    }
+
+    /// Whether the controls above the blocks hold in block `block`.
+    pub(crate) fn selects(&self, block: usize) -> bool {
+        (block << self.bits) & self.high == self.high_set
+    }
+}
+
+/// What the run-based kernels are checked against.
+#[cfg(test)]
+pub(crate) mod oracle {
+    use num_complex::Complex;
+    use std::f64::consts::{FRAC_PI_2, PI};
+
+    /// Gates as `(θ, φ, λ, power)`, covering every [`Shape`](super::Shape)
+    /// and the kernels' "phase is exactly 1" cases.
+    pub(crate) const GATES: [(f64, f64, f64, f64); 9] = [
+        (FRAC_PI_2, 0.0, PI, 1.0),       // h: general
+        (0.3, 0.2, 0.1, 1.0),            // general
+        (0.0, 0.0, 0.7, 1.0),            // rz/p: diag(1, e^{iλ}), first entry exactly 1
+        (0.0, 0.0, 0.7, 0.5),            // a diagonal to a power
+        (2.0 * PI, 0.3, 0.4, 1.0),       // diagonal, neither entry exactly 1
+        (PI, 0.0, PI, 1.0),              // x: anti-diagonal
+        (PI, FRAC_PI_2, FRAC_PI_2, 1.0), // y
+        (PI, 0.0, PI, -1.0),             // inv @ x
+        (PI, 0.0, PI, 3.0),              // pow(3) @ x
+    ];
+
+    /// `(target, controls, neg_controls)` on `n` qubits: every target
+    /// uncontrolled, with each other qubit as a positive or a negative
+    /// control, and with each pair of other qubits as two positive
+    /// controls (CCX) or a positive and a negative one.
+    pub(crate) fn placements(n: usize) -> Vec<(usize, Vec<usize>, Vec<usize>)> {
+        let mut out = Vec::new();
+        for t in 0..n {
+            out.push((t, vec![], vec![]));
+            for c in (0..n).filter(|&c| c != t) {
+                out.push((t, vec![c], vec![]));
+                out.push((t, vec![], vec![c]));
+                for d in (c + 1..n).filter(|&d| d != t) {
+                    out.push((t, vec![c, d], vec![]));
+                    out.push((t, vec![d], vec![c]));
                 }
-            });
+            }
+        }
+        out
+    }
+
+    /// A state of `n` qubits with a different amplitude at every index.
+    pub(crate) fn state(n: usize) -> Vec<Complex<f64>> {
+        (0..1 << n)
+            .map(|i| Complex::new((i as f64 * 0.37).sin(), (i as f64 * 0.91 + 0.5).cos()))
+            .collect()
+    }
+
+    /// The per-element loop the run-based kernels replaced: every index,
+    /// each control tested.
+    pub(crate) fn apply(
+        state: &mut [Complex<f64>],
+        m: [[Complex<f64>; 2]; 2],
+        target: usize,
+        controls: &[usize],
+        neg: &[usize],
+    ) {
+        let t = 1 << target;
+        for i in (0..state.len()).filter(|i| i & t == 0) {
+            if controls.iter().any(|&c| i >> c & 1 == 0) || neg.iter().any(|&c| i >> c & 1 == 1) {
+                continue;
+            }
+            let (a, b) = (state[i], state[i | t]);
+            state[i] = m[0][0] * a + m[0][1] * b;
+            state[i | t] = m[1][0] * a + m[1][1] * b;
+        }
     }
 }
 
@@ -465,35 +678,110 @@ mod tests {
         assert!((sv.global_phase() - 0.3).abs() < TOL);
     }
 
-    /// Build a non-trivial 4-qubit state by spreading amplitudes with
-    /// Hadamards, for use as a parallel/serial comparison fixture.
-    #[cfg(feature = "parallel")]
-    fn spread_state() -> StateVector<f64> {
-        let mut sv: StateVector<f64> = StateVector::zero(4);
-        for q in 0..4 {
-            sv.apply_unitary(&hadamard(), q);
+    /// Every run start, expanded to its indices, is exactly the indices
+    /// that satisfy the mask, in order.
+    #[test]
+    fn runs_cover_exactly_the_matching_indices() {
+        let bits = 6;
+        for mask in 0..1usize << bits {
+            for set in (0..1usize << bits).filter(|s| s & !mask == 0) {
+                let runs = Runs::new(bits, mask, set);
+                let got: Vec<usize> = runs.starts().flat_map(|s| s..s + runs.len()).collect();
+                let want: Vec<usize> = (0..1 << bits).filter(|i| i & mask == set).collect();
+                assert_eq!(got, want, "mask {mask:#b}, set {set:#b}");
+            }
         }
-        sv
+    }
+
+    /// The oracle's gates reach every kernel, in both precisions: rounding
+    /// noise doesn't push X off the anti-diagonal path.
+    #[test]
+    fn oracle_gates_cover_every_shape() {
+        fn kinds<F: Float>() -> Vec<&'static str> {
+            let cast = |x: f64| F::from(x).unwrap();
+            oracle::GATES
+                .iter()
+                .map(|&(theta, phi, lambda, power)| {
+                    let u = Unitary::new(cast(theta), cast(phi), cast(lambda));
+                    match Shape::of(Gate::new(u).pow(cast(power)).matrix()) {
+                        Shape::General(_) => "general",
+                        Shape::Diagonal(d0, d1) => match (d0.is_one(), d1.is_one()) {
+                            (true, false) => "diagonal, first is 1",
+                            (false, false) => "diagonal",
+                            _ => "diagonal, second is 1",
+                        },
+                        Shape::AntiDiagonal(..) => "anti-diagonal",
+                    }
+                })
+                .collect()
+        }
+        let want = [
+            "general",
+            "general",
+            "diagonal, first is 1",
+            "diagonal, first is 1",
+            "diagonal",
+            "anti-diagonal",
+            "anti-diagonal",
+            "anti-diagonal",
+            "anti-diagonal",
+        ];
+        assert_eq!(kinds::<f64>(), want);
+        assert_eq!(kinds::<f32>(), want);
+    }
+
+    /// The gate `oracle::GATES[k]` with `controls` and `neg_controls`.
+    fn oracle_gate(k: usize, controls: &[usize], neg: &[usize]) -> Gate<f64> {
+        let (theta, phi, lambda, power) = oracle::GATES[k];
+        let mut gate = Gate::new(Unitary::new(theta, phi, lambda)).pow(power);
+        gate.controls = controls.to_vec();
+        gate.neg_controls = neg.to_vec();
+        gate
+    }
+
+    /// A 6-qubit state vector (runs of 1 to 32 amplitudes) of distinct
+    /// amplitudes.
+    fn oracle_state() -> StateVector<f64> {
+        StateVector {
+            state: oracle::state(6),
+            size: 6,
+            global_phase: 0.0,
+        }
+    }
+
+    #[test]
+    fn apply_matches_the_per_element_loop() {
+        for k in 0..oracle::GATES.len() {
+            for (target, controls, neg) in oracle::placements(6) {
+                let gate = oracle_gate(k, &controls, &neg);
+                let mut sv = oracle_state();
+                sv.apply(&gate, target);
+                let mut want = oracle::state(6);
+                oracle::apply(&mut want, gate.matrix(), target, &controls, &neg);
+                assert!(
+                    states_close(sv.state(), &want),
+                    "gate {k}, target {target}, controls {controls:?}, neg {neg:?}",
+                );
+            }
+        }
     }
 
     #[cfg(feature = "parallel")]
     #[test]
     fn par_apply_matches_apply_for_each_target() {
-        // A controlled gate on every (control, target) pair must give the
-        // same state whether applied serially or in parallel.
-        for target in 0..4 {
-            for control in 0..4 {
-                if control == target {
-                    continue;
-                }
-                let gate = Gate::new(hadamard()).ctrl(control);
-                let mut serial = spread_state();
-                let mut parallel = spread_state();
+        // Every gate shape on every placement of the target and the
+        // controls gives the same state serially and in parallel.
+        for k in 0..oracle::GATES.len() {
+            for (target, controls, neg) in oracle::placements(6) {
+                let gate = oracle_gate(k, &controls, &neg);
+                let mut serial = oracle_state();
+                let mut parallel = oracle_state();
                 serial.apply(&gate, target);
                 parallel.par_apply(&gate, target);
-                assert!(
-                    states_close(serial.state(), parallel.state()),
-                    "mismatch for control {control}, target {target}",
+                assert_eq!(
+                    serial.state(),
+                    parallel.state(),
+                    "gate {k}, target {target}, controls {controls:?}, neg {neg:?}",
                 );
             }
         }

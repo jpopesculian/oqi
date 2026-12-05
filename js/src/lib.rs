@@ -79,8 +79,8 @@ export interface CommonOptions {
   /** Duration of one `dt`, as a timing literal ("0.5ns"). Source programs
    * only. */
   dt?: string;
-  /** The simulator to run on (default "scalar"). "prefer-gpu" runs on the
-   * GPU when WebGPU is available, else on "scalar". */
+  /** The simulator to run on (default "simd"). "prefer-gpu" runs on the
+   * GPU when WebGPU is available, else on "simd". */
   backend?: BackendName;
   /** Amplitude precision of the CPU state-vector simulators (default
    * "f64"). The GPU simulator is always "f32". */
@@ -124,13 +124,13 @@ export interface RunResult {
   measurements: Measurement[];
   /** The program's output variables, in program order. */
   outputs: Output[];
-  /** The backend that ran ("prefer-gpu" resolves to "gpu" or "scalar"). */
+  /** The backend that ran ("prefer-gpu" resolves to "gpu" or "simd"). */
   backend: BackendName;
   /** The amplitude precision that ran. */
   precision: Precision;
   /** The final state vector as interleaved `[re0, im0, re1, im1, ...]`,
    * when `statevector` was requested. */
-  statevector?: number[];
+  statevector?: Float64Array;
 }
 
 /** One observed value and how many shots produced it. */
@@ -151,7 +151,7 @@ export interface Histogram {
 /** The result of `sample`. */
 export interface SampleResult {
   shots: number;
-  /** The backend that ran ("prefer-gpu" resolves to "gpu" or "scalar"). */
+  /** The backend that ran ("prefer-gpu" resolves to "gpu" or "simd"). */
   backend: BackendName;
   /** The amplitude precision that ran. */
   precision: Precision;
@@ -393,8 +393,8 @@ struct Options {
     #[serde(default)]
     dt: Option<String>,
     /// Which simulator to run on, by the same names as the CLI's
-    /// `--backend`: `"scalar"` (default), `"simd"`, `"gpu"`, `"prefer-gpu"`
-    /// (WebGPU when available, else `"scalar"`), `"auto"`, `"sum"` or
+    /// `--backend`: `"scalar"`, `"simd"` (default), `"gpu"`, `"prefer-gpu"`
+    /// (WebGPU when available, else `"simd"`), `"auto"`, `"sum"` or
     /// `"mps"`.
     #[serde(default)]
     backend: Option<String>,
@@ -489,13 +489,10 @@ struct RunOutput {
     measurements: Vec<Measurement>,
     outputs: Vec<OutputEntry>,
     /// The backend that actually ran, by name (differs from the requested
-    /// one when `"prefer-gpu"` resolves to `"gpu"` or `"scalar"`).
+    /// one when `"prefer-gpu"` resolves to `"gpu"` or `"simd"`).
     backend: &'static str,
     /// The amplitude precision that ran: `"f32"` or `"f64"`.
     precision: &'static str,
-    /// Interleaved amplitudes `[re0, im0, re1, im1, ...]`, present iff requested.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    statevector: Option<Vec<f64>>,
 }
 
 /// The options [`run`] and [`sample`] share, parsed, with the program they
@@ -546,7 +543,7 @@ impl Session {
         }
         let (module, source) = load(program, opts.timings.as_ref(), opts.dt.as_deref())?;
 
-        let name = opts.backend.as_deref().unwrap_or("scalar");
+        let name = opts.backend.as_deref().unwrap_or("simd");
         let mut backend: BackendSpec = name.parse().map_err(|e| invalid(format!("{e}")))?;
         if let Some(precision) = &opts.precision {
             backend.precision = precision.parse().map_err(|e| invalid(format!("{e}")))?;
@@ -598,7 +595,7 @@ pub async fn run(program: JsValue, options: Option<JsValue>) -> Result<JsValue, 
         .map_err(|e| diag_err(&e, &session.source))?;
     let built = result.backend().copied().unwrap_or(session.backend);
 
-    to_js(&RunOutput {
+    let output = to_js(&RunOutput {
         measurements: result
             .measurements()
             .iter()
@@ -613,10 +610,15 @@ pub async fn run(program: JsValue, options: Option<JsValue>) -> Result<JsValue, 
             .collect(),
         backend: built.name(),
         precision: built.precision.as_str(),
-        statevector: result
-            .statevector()
-            .map(|amps| amps.iter().flat_map(|c| [c.re, c.im]).collect()),
-    })
+    })?;
+    // Interleaved `[re0, im0, re1, im1, ...]`, copied out of WebAssembly
+    // memory in one go.
+    if let Some(amps) = result.statevector() {
+        let interleaved: Vec<f64> = amps.iter().flat_map(|c| [c.re, c.im]).collect();
+        let array = js_sys::Float64Array::from(&interleaved[..]);
+        js_sys::Reflect::set(&output, &"statevector".into(), &array)?;
+    }
+    Ok(output)
 }
 
 /// Run a program for many shots (source text or bytecode) and return a

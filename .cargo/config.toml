@@ -1,0 +1,5 @@
+# Build WebAssembly with SIMD, so the `simd` backend's vector kernels compile
+# to WebAssembly SIMD instead of scalar code. Every current major browser and
+# Node.js runs it. A `RUSTFLAGS` environment variable replaces these flags.
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "target-feature=+simd128"]

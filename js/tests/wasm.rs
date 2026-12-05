@@ -1,7 +1,7 @@
 #![cfg(target_arch = "wasm32")]
 
 use serde::Deserialize;
-use wasm_bindgen::JsValue;
+use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_test::wasm_bindgen_test;
 
 const BELL: &str = r#"
@@ -97,8 +97,11 @@ async fn run_bell() {
     assert_ne!(out.measurements[0].qubit, out.measurements[1].qubit);
     assert_eq!(out.measurements[0].value, out.measurements[1].value);
     assert!(out.outputs.iter().any(|o| o.name == "c"));
-    // 2 qubits -> 4 amplitudes, interleaved re/im.
+    // 2 qubits -> 4 amplitudes, interleaved re/im, in a Float64Array.
     assert_eq!(out.statevector.as_ref().unwrap().len(), 8);
+    let raw = oqi_js::run(BELL.into(), Some(options(opts))).await.unwrap();
+    let statevector = js_sys::Reflect::get(&raw, &"statevector".into()).unwrap();
+    assert!(statevector.is_instance_of::<js_sys::Float64Array>());
 
     // Fixed seed makes the run deterministic.
     let again = run(BELL, options(opts)).await.unwrap();
@@ -364,7 +367,7 @@ async fn sample_bell_histogram() {
         .await
         .unwrap();
     assert_eq!(out.shots, 200);
-    assert_eq!(out.backend, "scalar");
+    assert_eq!(out.backend, "simd");
     assert_eq!(out.precision, "f64");
     // One histogram for the `c` register; counts sum to the shot total, and a
     // Bell state only ever yields the correlated "00"/"11" outcomes.
@@ -498,12 +501,12 @@ async fn backends_share_the_cli_names() {
     let c = out.histograms.iter().find(|h| h.name == "c").unwrap();
     assert_eq!(c.bars.len(), 1, "a product state");
 
-    // Without WebGPU (node), `prefer-gpu` falls back to the scalar simulator
+    // Without WebGPU (node), `prefer-gpu` falls back to the SIMD simulator
     // and `gpu` itself is an error.
     let out = sample(BELL, options(r#"{ "backend": "prefer-gpu", "shots": 10 }"#))
         .await
         .unwrap();
-    assert_eq!(out.backend, "scalar");
+    assert_eq!(out.backend, "simd");
     let err = sample(BELL, options(r#"{ "backend": "gpu" }"#))
         .await
         .unwrap_err();

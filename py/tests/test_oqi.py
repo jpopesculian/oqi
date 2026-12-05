@@ -272,7 +272,7 @@ def test_backend_options():
     # The wheel is built without the wgpu simulator.
     with pytest.raises(oqi.OqiError, match="backend unavailable"):
         oqi.run(BELL, backend="gpu")
-    assert oqi.run(BELL, backend="prefer-gpu").backend == "scalar"
+    assert oqi.run(BELL, backend="prefer-gpu").backend == "simd"
 
 
 def test_sample_bell_histogram():

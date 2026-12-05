@@ -13,7 +13,7 @@ dependency.
 
 ```toml
 [dependencies]
-oqi = "0.1"
+oqi = "0.2"
 ```
 
 ## Run a program

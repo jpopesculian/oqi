@@ -58,11 +58,12 @@ pub(super) fn signature(op: UnOp, arg: PrimitiveTy) -> Option<UnSignature> {
 }
 
 pub(super) fn eval(op: UnOp, arg: &Scalar) -> Result<Primitive> {
-    Ok(match (op, arg.value()) {
-        (UnOp::Real, Primitive::Complex(c)) => Primitive::Float(c.re),
-        (UnOp::Imag, Primitive::Complex(c)) => Primitive::Float(c.im),
-        (_, Primitive::Float(v)) if let Some(f) = float_fn(op) => Primitive::Float(f(*v)),
-        (_, Primitive::Complex(c)) if let Some(f) = complex_fn(op) => Primitive::Complex(f(*c)),
-        _ => return Err(op.unsupported(arg.ty())),
-    })
+    let value = match (op, arg.value()) {
+        (UnOp::Real, Primitive::Complex(c)) => Some(Primitive::Float(c.re)),
+        (UnOp::Imag, Primitive::Complex(c)) => Some(Primitive::Float(c.im)),
+        (_, Primitive::Float(v)) => float_fn(op).map(|f| Primitive::Float(f(*v))),
+        (_, Primitive::Complex(c)) => complex_fn(op).map(|f| Primitive::Complex(f(*c))),
+        _ => None,
+    };
+    value.ok_or_else(|| op.unsupported(arg.ty()))
 }

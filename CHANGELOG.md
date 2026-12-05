@@ -18,6 +18,8 @@ together; this project follows [Semantic Versioning](https://semver.org).
   CZ, CP, …) and anti-diagonal ones (X, Y, CX, CY, …) have their own
   kernels. Ten layers of `h`, `rz` and `cx` on 20 qubits in WebAssembly take
   under half their previous time.
+- The crates build with Rust 1.90, their declared `rust-version`;
+  `oqi-classical` 0.1.0 needed a newer compiler.
 
 ## 0.1.0
 
